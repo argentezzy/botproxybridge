@@ -13,7 +13,7 @@ from telethon.network.connection.tcpmtproxy import ConnectionTcpMTProxyRandomize
 from telethon.sessions import SQLiteSession
 
 from app.config import Settings
-from app.converters import callback_to_bot_api, message_to_bot_api
+from app.converters import callback_to_bot_api, chat_to_bot_api, message_to_bot_api, user_to_bot_api
 from app.files import FileRegistry
 
 logger = logging.getLogger(__name__)
@@ -40,6 +40,13 @@ class BotPool:
 
     def _token_key(self, token: str) -> str:
         return hashlib.sha256(token.encode()).hexdigest()[:16]
+
+    def _push(self, runtime: BotRuntime, update: dict[str, Any]) -> None:
+        runtime.update_seq += 1
+        update = {"update_id": runtime.update_seq, **update}
+        runtime.updates.append(update)
+        while len(runtime.updates) > 5000:
+            runtime.updates.popleft()
 
     async def get(self, token: str) -> BotRuntime:
         if token not in self.settings.allowed_tokens:
@@ -71,8 +78,8 @@ class BotPool:
             settings.api_hash,
             connection=ConnectionTcpMTProxyRandomizedIntermediate,
             proxy=proxy,
-            connection_retries=10,
-            retry_delay=2,
+            connection_retries=3,
+            retry_delay=1,
             auto_reconnect=True,
         )
         await client.start(bot_token=token)
@@ -92,29 +99,67 @@ class BotPool:
                 return
             try:
                 message = await message_to_bot_api(event, files)
-                runtime.update_seq += 1
-                runtime.updates.append(
-                    {"update_id": runtime.update_seq, "message": message}
-                )
-                while len(runtime.updates) > 5000:
-                    runtime.updates.popleft()
+                chat = message.get("chat") or {}
+                if chat.get("type") == "channel":
+                    self._push(runtime, {"channel_post": message})
+                else:
+                    self._push(runtime, {"message": message})
             except Exception:
                 logger.exception("failed to enqueue message update")
+
+        async def on_edited(event: events.MessageEdited.Event) -> None:
+            if not event.message or event.out:
+                return
+            try:
+                message = await message_to_bot_api(event, files)
+                chat = message.get("chat") or {}
+                if chat.get("type") == "channel":
+                    self._push(runtime, {"edited_channel_post": message})
+                else:
+                    self._push(runtime, {"edited_message": message})
+            except Exception:
+                logger.exception("failed to enqueue edited update")
 
         async def on_callback(event: events.CallbackQuery.Event) -> None:
             try:
                 query = await callback_to_bot_api(event)
-                runtime.update_seq += 1
-                runtime.updates.append(
-                    {"update_id": runtime.update_seq, "callback_query": query}
-                )
-                while len(runtime.updates) > 5000:
-                    runtime.updates.popleft()
+                self._push(runtime, {"callback_query": query})
             except Exception:
                 logger.exception("failed to enqueue callback update")
 
+        async def on_chat_action(event: events.ChatAction.Event) -> None:
+            try:
+                chat = await event.get_chat()
+                user = await event.get_user() if event.user_id else None
+                me_id = me.id
+                payload = {
+                    "chat": chat_to_bot_api(chat),
+                    "date": int(event.action_message.date.timestamp())
+                    if getattr(event, "action_message", None) and event.action_message.date
+                    else int(time.time()),
+                    "from": user_to_bot_api(user) if user else {"id": 0, "is_bot": False, "first_name": ""},
+                    "old_chat_member": {
+                        "user": user_to_bot_api(user) if user else {},
+                        "status": "left" if event.user_added or event.user_joined else "member",
+                    },
+                    "new_chat_member": {
+                        "user": user_to_bot_api(user) if user else {},
+                        "status": "member"
+                        if event.user_added or event.user_joined
+                        else ("kicked" if event.user_kicked else "left"),
+                    },
+                }
+                key = "my_chat_member" if user and user.id == me_id else "chat_member"
+                # Only emit when we have a meaningful membership change
+                if event.user_added or event.user_joined or event.user_kicked or event.user_left:
+                    self._push(runtime, {key: payload})
+            except Exception:
+                logger.exception("failed to enqueue chat_action update")
+
         client.add_event_handler(on_new_message, events.NewMessage(incoming=True))
+        client.add_event_handler(on_edited, events.MessageEdited(incoming=True))
         client.add_event_handler(on_callback, events.CallbackQuery())
+        client.add_event_handler(on_chat_action, events.ChatAction())
         logger.info("Bot ready @%s id=%s token_key=%s", runtime.username, me.id, token_key)
         return runtime
 
@@ -131,14 +176,20 @@ class BotPool:
         deadline = time.monotonic() + timeout
         allowed = set(allowed_updates or [])
 
+        known_keys = (
+            "message",
+            "edited_message",
+            "channel_post",
+            "edited_channel_post",
+            "callback_query",
+            "my_chat_member",
+            "chat_member",
+        )
+
         def match(upd: dict[str, Any]) -> bool:
             if not allowed:
                 return True
-            if "message" in upd and "message" in allowed:
-                return True
-            if "callback_query" in upd and "callback_query" in allowed:
-                return True
-            return False
+            return any(k in upd and k in allowed for k in known_keys)
 
         while True:
             # Clients may keep a huge offset from real Bot API; our ids start at 1.

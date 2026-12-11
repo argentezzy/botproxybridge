@@ -22,6 +22,21 @@ logger = logging.getLogger("botproxybridge")
 BOT_PATH = re.compile(r"^/bot(?P<token>[^/]+)/(?P<method>[a-zA-Z0-9_]+)$")
 FILE_PATH = re.compile(r"^/file/bot(?P<token>[^/]+)/(?P<path>.+)$")
 
+UPLOAD_FIELDS = frozenset(
+    {
+        "document",
+        "photo",
+        "audio",
+        "voice",
+        "video",
+        "animation",
+        "video_note",
+        "sticker",
+        "thumbnail",
+        "thumb",
+    }
+)
+
 
 class AppState:
     def __init__(self) -> None:
@@ -44,18 +59,71 @@ def _fail(description: str, status: int = 400, error_code: int = 400) -> web.Res
 
 
 async def health(_: web.Request) -> web.Response:
+    from app.api import supported_methods
+
     return web.json_response(
         {
             "ok": True,
             "service": "botproxybridge",
             "bots": len(STATE.settings.allowed_tokens),
+            "methods": len(supported_methods()),
         }
     )
 
 
-async def _parse_payload(request: web.Request) -> tuple[dict[str, Any], tuple[str, bytes, str] | None]:
+async def debug_dialogs(request: web.Request) -> web.Response:
+    """Bots cannot GetDialogs — return a clear error instead of 500."""
+    token = str(request.rel_url.query.get("token") or "")
+    if not token:
+        return _fail("token query param required", status=400, error_code=400)
+    if token not in STATE.settings.allowed_tokens:
+        return _fail("Unauthorized", status=401, error_code=401)
+    return _fail(
+        "Telegram bots cannot list dialogs (GetDialogs/BotMethodInvalid). "
+        "Send /start@bot in the group while the bridge is running, or forward "
+        "a group message to the bot in private, then call getUpdates / find-chats.py",
+        status=400,
+        error_code=400,
+    )
+
+
+async def debug_members(request: web.Request) -> web.Response:
+    """List group/channel members via live Telethon client."""
+    token = str(request.rel_url.query.get("token") or "")
+    chat = str(request.rel_url.query.get("chat_id") or "")
+    if not token or not chat:
+        return _fail("token and chat_id query params required", status=400, error_code=400)
+    if token not in STATE.settings.allowed_tokens:
+        return _fail("Unauthorized", status=401, error_code=401)
+    try:
+        runtime = await STATE.pool.get(token)
+        entity = int(chat)
+        out: list[dict[str, Any]] = []
+        async for user in runtime.client.iter_participants(entity):
+            participant = getattr(user, "participant", None)
+            status = type(participant).__name__ if participant is not None else "member"
+            out.append(
+                {
+                    "id": int(user.id),
+                    "is_bot": bool(getattr(user, "bot", False)),
+                    "username": getattr(user, "username", None),
+                    "first_name": getattr(user, "first_name", None),
+                    "last_name": getattr(user, "last_name", None),
+                    "participant": status,
+                }
+            )
+        return _ok(out)
+    except Exception as exc:
+        logger.exception("debug_members failed")
+        return _fail(str(exc), status=500, error_code=500)
+
+
+async def _parse_payload(
+    request: web.Request,
+) -> tuple[dict[str, Any], tuple[str, bytes, str] | None, dict[str, tuple[str, bytes, str]]]:
     ctype = request.content_type or ""
-    upload = None
+    upload: tuple[str, bytes, str] | None = None
+    uploads: dict[str, tuple[str, bytes, str]] = {}
     payload: dict[str, Any] = {}
 
     if request.method == "GET":
@@ -69,9 +137,15 @@ async def _parse_payload(request: web.Request) -> tuple[dict[str, Any], tuple[st
             name = part.name or ""
             if part.filename:
                 content = await part.read(decode=False)
-                upload = (part.filename, content, part.headers.get("Content-Type", "application/octet-stream"))
-                # Bot API uses field name document/photo/etc.
-                payload["_upload_field"] = name
+                item = (
+                    part.filename,
+                    content,
+                    part.headers.get("Content-Type", "application/octet-stream"),
+                )
+                uploads[name] = item
+                if name in UPLOAD_FIELDS or not upload:
+                    upload = item
+                    payload["_upload_field"] = name
             else:
                 payload[name] = (await part.text()).strip()
     elif "application/json" in ctype:
@@ -82,7 +156,6 @@ async def _parse_payload(request: web.Request) -> tuple[dict[str, Any], tuple[st
         except Exception:
             payload = {}
     else:
-        # x-www-form-urlencoded or raw
         try:
             data = await request.post()
             payload = {k: data.getone(k) for k in data.keys()}
@@ -96,24 +169,25 @@ async def _parse_payload(request: web.Request) -> tuple[dict[str, Any], tuple[st
                 except Exception:
                     pass
 
-    # normalize booleans / nested json fields commonly sent as strings
+    json_keys = (
+        "reply_markup",
+        "commands",
+        "allowed_updates",
+        "media",
+        "options",
+        "permissions",
+        "message_ids",
+        "link_preview_options",
+        "reply_parameters",
+        "results",
+    )
     for key in list(payload.keys()):
-        if key == "reply_markup" and isinstance(payload[key], str):
+        if key in json_keys and isinstance(payload[key], str):
             try:
                 payload[key] = json.loads(payload[key])
             except Exception:
                 pass
-        if key == "commands" and isinstance(payload[key], str):
-            try:
-                payload[key] = json.loads(payload[key])
-            except Exception:
-                pass
-        if key == "allowed_updates" and isinstance(payload[key], str):
-            try:
-                payload[key] = json.loads(payload[key])
-            except Exception:
-                pass
-    return payload, upload
+    return payload, upload, uploads
 
 
 async def bot_api(request: web.Request) -> web.Response:
@@ -128,7 +202,7 @@ async def bot_api(request: web.Request) -> web.Response:
     if token not in STATE.settings.allowed_tokens:
         return _fail("Unauthorized", status=401, error_code=401)
 
-    payload, upload = await _parse_payload(request)
+    payload, upload, uploads = await _parse_payload(request)
 
     try:
         if method == "getUpdates":
@@ -152,18 +226,22 @@ async def bot_api(request: web.Request) -> web.Response:
             return _ok(result)
 
         runtime = await STATE.pool.get(token)
-        field = payload.pop("_upload_field", None)
-        file_tuple = upload
-        if upload and field in ("document", "photo", "audio", "voice", "video"):
-            # already set
-            pass
+        if uploads and "_upload_field" not in payload:
+            for name in uploads:
+                if name in UPLOAD_FIELDS:
+                    payload["_upload_field"] = name
+                    break
+            else:
+                payload["_upload_field"] = next(iter(uploads))
+
         result = await call_bot_api(
             runtime.client,
             method,
             payload,
             file_registry=runtime.files,
             token_key=runtime.token_key,
-            upload=file_tuple,
+            upload=upload,
+            uploads=uploads,
         )
         return _ok(result)
     except PermissionError as exc:
@@ -203,6 +281,8 @@ async def on_cleanup(app: web.Application) -> None:
 def create_app() -> web.Application:
     app = web.Application(client_max_size=64 * 1024 * 1024)
     app.router.add_get("/health", health)
+    app.router.add_get("/debug/dialogs", debug_dialogs)
+    app.router.add_get("/debug/members", debug_members)
     app.router.add_route("*", "/bot{token}/{method}", bot_api)
     app.router.add_get("/file/bot{token}/{path:.*}", file_api)
     app.on_cleanup.append(on_cleanup)

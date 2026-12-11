@@ -1,10 +1,10 @@
 # BotProxyBridge
 
+> **Этот проект создан с помощью нейросети** (AI-assisted / vibe-coded). Код, архитектура и документация сгенерированы и доработаны в диалоге с ИИ; используйте и аудируйте осознанно.
+
 Локальный HTTP-фасад под [Telegram Bot API](https://core.telegram.org/bots/api). Снаружи бот ходит как на `api.telegram.org`, внутри — [Telethon](https://github.com/LonamiWebs/Telethon) через [tg-ws-proxy](https://github.com/Flowseal/tg-ws-proxy) (MTProto).
 
 Задуман под **aiogram** (и вообще Bot API-клиенты: PTB, httpx): когда с сервера HTTPS к Telegram мёртв, а MTProto через прокси жив — бот продолжает слать обычные `bot.send_message` / polling, без переписывания на Telethon.
-
-> Проект написан нейросетью.
 
 ```
 bot  →  :8096 BotProxyBridge  →  Telethon  →  :1443 tg-ws-proxy  →  Telegram
@@ -71,6 +71,17 @@ extra_hosts:
 TELEGRAM_API_BASE=http://host.docker.internal:8096
 ```
 
+**aiogram 3:**
+
+```python
+from aiogram import Bot
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.client.telegram import TelegramAPIServer
+
+local = TelegramAPIServer.from_base("http://127.0.0.1:8096")
+bot = Bot(token=TOKEN, session=AiohttpSession(api=local))
+```
+
 python-telegram-bot:
 
 ```python
@@ -79,9 +90,19 @@ Application.builder().token(TOKEN).base_url(f"{API_BASE}/bot").base_file_url(f"{
 
 ## Методы
 
-Сейчас: `getMe`, `getUpdates`, `sendMessage`, `editMessageText`, `deleteMessage`, `answerCallbackQuery`, `setMyCommands`, `sendDocument`, `sendPhoto`, `getFile` (+ `/file/bot…`), `getChat`, заглушки webhook.
+Best-effort слой под **aiogram**: HTTP-контракт Bot API, внутри — Telethon/MTProto. Реестр хендлеров: `app/api/`.
 
-Остальное — в `app/methods.py` по мере надобности. Входящие апдейты из Telethon events, не из официального long-poll.
+**Сообщения / медиа:** `sendMessage`, `forwardMessage(s)`, `copyMessage(s)`, `editMessageText/Caption/ReplyMarkup`, `deleteMessage(s)`, `sendPhoto/Document/Audio/Voice/Video/Animation/VideoNote/Sticker`, `sendMediaGroup`, `sendLocation/Venue/Contact/Poll/Dice`, `sendChatAction`, `pin/unpinChatMessage`, `getFile` (+ `/file/bot…`).
+
+**Чаты / админка:** `getChat`, `getChatMember`, `getChatAdministrators`, `getChatMemberCount`, `leaveChat`, `setChatTitle/Description/Photo`, `deleteChatPhoto`, `export/createChatInviteLink`, `ban/unban/restrict/promoteChatMember`, `setChatPermissions`, `setChatAdministratorCustomTitle`.
+
+**Бот / polling:** `getMe`, `getUpdates`, `set/get/deleteMyCommands`, `answerCallbackQuery`, `getUserProfilePhotos`, webhook-заглушки (`deleteWebhook`, `getWebhookInfo`, …).
+
+**Апдейты:** `message`, `edited_message`, `channel_post`, `edited_channel_post`, `callback_query`, `my_chat_member`, `chat_member`.
+
+**Явно не поддержано (понятная ошибка):** payments / Stars, games, business, passport, inline/`answerInlineQuery`, gifts. Официальные `file_id` с `api.telegram.org` не портативны — используйте upload/URL или bridge-id `lw:…`.
+
+Список живых методов: `GET /health` → поле `methods`.
 
 ## Промпт для AI
 
